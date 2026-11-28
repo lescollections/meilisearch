@@ -77,6 +77,11 @@ class WLPlugSearchEngineMeilisearch extends BaseSearchPlugin implements IWLPlugS
 	/** Tâches Meilisearch enfilées sans attente, en attente de vérification à la fin */
 	static protected $pending_tasks = [];
 
+	/**
+	 * Un vidage de fin de requête est-il déjà programmé ? Voir planifieVidageFinal().
+	 */
+	static protected $vidage_final_arme = false;
+
 	/** Attributs réellement présents dans chaque index, relevés une fois par processus */
 	static protected $index_fields = [];
 
@@ -211,11 +216,53 @@ class WLPlugSearchEngineMeilisearch extends BaseSearchPlugin implements IWLPlugS
 	# -------------------------------------------------------
 	public function __destruct() {
 		if (defined('__CollectiveAccess_Installer__') && __CollectiveAccess_Installer__) { return; }
-		try {
-			$this->flush();
-		} catch (\Exception $e) {
-			Meilisearch\Log::error('Écriture finale de l\'index impossible : ' . $e->getMessage());
+
+		// Quand on attend le moteur — le cas de la ligne de commande — on vide tout de
+		// suite : c'est ce qui fait qu'un `rebuild-search-index` terminé signifie
+		// « index prêt ». La condition est celle de l'attente, pas celle du SAPI :
+		// si on n'attend pas l'absorption du lot, rien ne justifie de poster deux fois,
+		// et le comportement reste vérifiable en ligne de commande avec
+		// CA_MEILISEARCH_WAIT_FOR_INDEXING_CLI=0.
+		if ((bool)$this->getOption('waitForIndexing')) {
+			try {
+				$this->flush();
+			} catch (\Exception $e) {
+				Meilisearch\Log::error('Écriture finale de l\'index impossible : ' . $e->getMessage());
+			}
+			return;
 		}
+
+		// Sinon — la requête web — le vidage est REPORTÉ à la fin de la requête.
+		//
+		// 28/11/2026, mesuré sur comodo-preprod : le socle construit puis détruit un
+		// moteur à chaque appel à update(), et un seul enregistrement en fait deux —
+		// celui du libellé (BaseLabel->update()) puis celui de la fiche. Chaque
+		// destruction postait son propre lot : 13 appels HTTP pour 7 routes, chacune
+		// appelée exactement deux fois, soit 0,43 s des 0,70 s de l'enregistrement.
+		// Les tampons étant statiques, un vidage unique en fin de requête poste chaque
+		// index une seule fois.
+		self::planifieVidageFinal();
+	}
+	# -------------------------------------------------------
+	/**
+	 * Arme un vidage unique en fin de requête.
+	 *
+	 * Ré-armable à dessein : un moteur détruit APRÈS le passage de la fonction
+	 * d'arrêt en programme une autre, sinon son lot ne partirait jamais. PHP
+	 * exécute bien une fonction d'arrêt enregistrée depuis une fonction d'arrêt.
+	 */
+	private static function planifieVidageFinal(): void {
+		if (self::$vidage_final_arme) { return; }
+		self::$vidage_final_arme = true;
+		register_shutdown_function(static function() {
+			self::$vidage_final_arme = false;
+			if (!self::$write_buffer_size && !sizeof(self::$delete_buffer) && !sizeof(self::$pending_tasks)) { return; }
+			try {
+				(new self())->flush();
+			} catch (\Exception $e) {
+				Meilisearch\Log::error('Écriture finale de l\'index impossible : ' . $e->getMessage());
+			}
+		});
 	}
 	# -------------------------------------------------------
 	/**
